@@ -58,7 +58,7 @@ async function transformImage(env,token,chatId,fileId,action){
     const info=await env.IMAGES.info(source.body);const width=info?.width??"unknown";const height=info?.height??"unknown";const size=info?.fileSize?formatBytes(info.fileSize):"unknown";const format=info?.format||"unknown";const mp=Number.isFinite(info?.width)&&Number.isFinite(info?.height)?((info.width*info.height)/1000000).toFixed(2):"unknown";
     await telegram("sendMessage",token,{chat_id:chatId,text:`ℹ️ Image Info\n\nResolution: ${width} × ${height}\nFormat: ${format}\nSize: ${size}\nMegapixels: ${mp} MP`,reply_markup:MAIN_MENU});return;
   }
-  let mpTarget=null;let transform={fit:"scale-down"};let outputFormat="image/jpeg";let quality=88;let filename="ipx-lab-result.jpg";let caption="✅ Done";
+  let mpTarget=null;let mpInfo=null;let transform={fit:"scale-down"};let outputFormat="image/jpeg";let quality=88;let filename="ipx-lab-result.jpg";let caption="✅ Done";
   if(action==="metadata"){transform={fit:"scale-down",metadata:"none"};quality=100;filename="ipx-lab-metadata-removed.jpg";caption="✅ Metadata removed";}
   else if(action==="safe-share:metadata"){transform={fit:"scale-down",metadata:"none"};quality=100;filename="ipx-lab-safe-share-metadata.jpg";caption="🛡️ Safe Share ready\n\n✓ Hidden metadata removed\n✓ GPS/EXIF removed";}
   else if(action==="safe-share:size"){transform={width:2000,fit:"scale-down"};quality=90;filename="ipx-lab-safe-share-2000px.jpg";caption="🛡️ Safe Share copy ready\n\n✓ Long edge limited to 2000 px";}
@@ -99,6 +99,7 @@ async function transformImage(env,token,chatId,fileId,action){
     const newW=Math.max(1,Math.round(baseW*scale)),newH=Math.max(1,Math.round(baseH*scale));
     if(newW>10000||newH>10000)throw new Error("That result would be longer than 10000 px on one side. Choose fewer megapixels.");
     const keepPng=/png/i.test(String(info?.format||""));
+    mpInfo={baseW,baseH,newW,newH,keepPng};
     transform={width:newW,height:newH,fit:"contain"};
     outputFormat=keepPng?"image/png":"image/jpeg";
     quality=keepPng?undefined:90;
@@ -106,7 +107,20 @@ async function transformImage(env,token,chatId,fileId,action){
     filename=`ipx-lab-${resultMp}mp.${keepPng?"png":"jpg"}`;
     caption=`📐 Megapixels changed\n\nOriginal: ${baseW} × ${baseH} px · ${((baseW*baseH)/1000000).toFixed(2)} MP\nResult: ${newW} × ${newH} px · ${resultMp} MP\nNo stretching · no cropping`+(keepPng?"\nPNG · transparency kept":"");
   }
-  let handle=env.IMAGES.input(prepared.stream);if(prepared.rotation)handle=handle.transform(prepared.rotation);const pipeline=handle.transform(transform);const output=await pipeline.output({format:outputFormat,...(quality!==undefined?{quality}:{})});let resultResponse=output.response();if(!resultResponse.ok)throw new Error(`Image transformation failed (${resultResponse.status})`);if(action==="metadata"||action==="safe-share:metadata"||action==="safe-share:both"){const cleaned=stripJpegMetadataBytes(await resultResponse.arrayBuffer());resultResponse=new Response(cleaned,{status:200,headers:{"content-type":"image/jpeg"}});}
+  const runPipeline=async(t)=>{let h=env.IMAGES.input(new Response(prepared.bytes).body);if(prepared.rotation)h=h.transform(prepared.rotation);const o=await h.transform(t).output({format:outputFormat,...(quality!==undefined?{quality}:{})});const r=o.response();if(!r.ok)throw new Error(`Image transformation failed (${r.status})`);return r;};
+  let resultResponse=await runPipeline(transform);
+  if(mpInfo){
+    const measure=async(r)=>{const buf=await r.arrayBuffer();let w=0,h=0;try{const i=await env.IMAGES.info(new Response(buf).body);w=Number(i?.width)||0;h=Number(i?.height)||0;}catch(error){console.error("IPX LAB measure error",error);}return{buf,type:r.headers.get("content-type")||outputFormat,w,h};};
+    let best=await measure(resultResponse);
+    if(best.w>0&&best.w*best.h<mpTarget*1000000*0.9){try{const alt=await measure(await runPipeline({width:mpInfo.newW,height:mpInfo.newH,fit:"cover"}));if(alt.w*alt.h>best.w*best.h)best=alt;}catch(error){console.error("IPX LAB megapixel fallback error",error);}}
+    if(best.w>0&&best.h>0){
+      const gotMp=(best.w*best.h)/1000000;
+      caption=`📐 Megapixels changed\n\nOriginal: ${mpInfo.baseW} × ${mpInfo.baseH} px · ${((mpInfo.baseW*mpInfo.baseH)/1000000).toFixed(2)} MP\nResult: ${best.w} × ${best.h} px · ${gotMp.toFixed(2)} MP\nNo stretching · no cropping`+(mpInfo.keepPng?"\nPNG · transparency kept":"");
+      if(gotMp<mpTarget*0.9)caption+=`\n⚠️ Requested ${mpTarget} MP, got ${gotMp.toFixed(2)} MP`;
+    }
+    resultResponse=new Response(best.buf,{status:200,headers:{"content-type":best.type}});
+  }
+  if(action==="metadata"||action==="safe-share:metadata"||action==="safe-share:both"){const cleaned=stripJpegMetadataBytes(await resultResponse.arrayBuffer());resultResponse=new Response(cleaned,{status:200,headers:{"content-type":"image/jpeg"}});}
   const sent=await sendTransformedFile(token,chatId,resultResponse,filename,caption);await rememberSource(env,chatId,sent.fileId);
 }
 function parseCustomResize(text){const raw=String(text||"").trim().toLowerCase().replace(/,/g,".").replace(/[xх×]/g,"x");const match=raw.match(/^(\d{2,5})(?:\s*x\s*(\d{2,5}))?$/);if(!match)return null;const width=Number(match[1]);const height=match[2]?Number(match[2]):null;if(width<50||width>10000||(height!==null&&(height<50||height>10000)))return null;return{width,height};}
