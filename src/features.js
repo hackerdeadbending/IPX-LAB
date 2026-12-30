@@ -1,5 +1,6 @@
 import currentWorker from "./entry.js";
 import { prepareImage } from "./orientation.js";
+import { removeWatermark } from "./watermark.js";
 import { consumePhoto, consumeAiOperation, registerUser, grantPremium, revokePremium, findUserByIdentifier, getAdminStats, getAdminTarget, setAdminTarget, clearAdminTarget, isAdmin } from "./db.js";
 
 const FILTERS = {
@@ -38,7 +39,7 @@ async function sendPremium(token, chatId, amount) {
 async function showFilters(token, chatId) {
   await tg(token, "sendMessage", { chat_id: chatId, text: "🎬 Filters\n\nGive your photo a cinematic, film or professional look.", reply_markup: { inline_keyboard: [[{text:"🎬 Cinema",callback_data:"filter:cinema"},{text:"🌑 Dark Cinema",callback_data:"filter:dark-cinema"}],[{text:"🌅 Golden Hour",callback_data:"filter:golden"},{text:"🌃 Night Film",callback_data:"filter:night"}],[{text:"🟠 Warm Film",callback_data:"filter:warm"},{text:"🔵 Cold Film",callback_data:"filter:cold"}],[{text:"🎞 35mm",callback_data:"filter:35mm"},{text:"📽 Vintage Film",callback_data:"filter:vintage"}],[{text:"🖤 Noir",callback_data:"filter:noir"},{text:"🌫 Moody",callback_data:"filter:moody"}],[{text:"⚫ Black & White",callback_data:"filter:bw"},{text:"🎭 Dramatic B&W",callback_data:"filter:dramatic-bw"}],[{text:"↩️ Back",callback_data:"back"}]] } });
 }
-async function applyFilter(env, token, chatId, action) {
+async function applyFilter(env, token, chatId, action, languageCode) {
   const preset = FILTERS[action];
   if (!preset) return false;
   const fileId = await source(env, chatId);
@@ -58,7 +59,7 @@ async function applyFilter(env, token, chatId, action) {
   form.append("chat_id", String(chatId));
   form.append("document", new File([bytes], isPng ? preset.filename.replace(/\.jpg$/, ".png") : preset.filename, {type: isPng ? "image/png" : "image/jpeg"}));
   form.append("caption", `🎬 ${preset.name}\n\nFilter applied. You can continue editing this result.`);
-  form.append("reply_markup", JSON.stringify({inline_keyboard:[[ {text:"🎬 Filters",callback_data:"filters"},{text:"⭐ Buy Premium",callback_data:"premium"} ],[ {text:"✂️ Remove Background",callback_data:"ai:remove-bg"} ]] }));
+  form.append("reply_markup", JSON.stringify({inline_keyboard:[[ {text:"🎬 Filters",callback_data:"filters"},{text:"⭐ Buy Premium",callback_data:"premium"} ],[ {text:"✂️ Remove Background",callback_data:"ai:remove-bg"} ],[ {text:/^(ru|uk|be)/i.test(String(languageCode || "")) ? "🧹 Удалить водяной знак" : "🧹 Remove Watermark",callback_data:"ai:remove-watermark"} ]] }));
   form.append("disable_content_type_detection", "true");
   const sent = await fetch(telegramUrl(token,"sendDocument"), {method:"POST", body:form});
   const data = await sent.json();
@@ -76,7 +77,8 @@ function mainMenuMarkup(ru) {
     [{ text: t("🧹 Remove Metadata", "🧹 Удалить метаданные"), callback_data: "metadata" }],
     [{ text: t("ℹ️ Image Info", "ℹ️ Информация об изображении"), callback_data: "info" }],
     [{ text: "🎬 Filters", callback_data: "filters" }, { text: "⭐ Buy Premium", callback_data: "premium" }],
-    [{ text: t("✂️ Remove Background", "✂️ Удалить фон"), callback_data: "ai:remove-bg" }]
+    [{ text: t("✂️ Remove Background", "✂️ Удалить фон"), callback_data: "ai:remove-bg" }],
+    [{ text: t("🧹 Remove Watermark", "🧹 Удалить водяной знак"), callback_data: "ai:remove-watermark" }]
   ] };
 }
 async function removeBackground(env, token, chatId, languageCode) {
@@ -230,6 +232,20 @@ export default {
     }
     if (update?.callback_query) {
       const action = update.callback_query.data || "";
+      if (action === "ai:remove-watermark") {
+        const cbId = update.callback_query.id;
+        const lang = update.callback_query.from?.language_code;
+        try { await tg(token, "answerCallbackQuery", { callback_query_id: cbId }); } catch {}
+        ctx.waitUntil((async () => {
+          try { await removeWatermark(env, token, chatId, lang, mainMenuMarkup); }
+          catch (error) {
+            console.error("IPX LAB watermark error", error?.name, error?.message);
+            const ru = /^(ru|uk|be)/i.test(String(lang || ""));
+            try { await tg(token, "sendMessage", { chat_id: chatId, text: ru ? "❌ Не удалось обработать водяной знак. Исходное фото сохранено. Попробуйте ещё раз или отправьте фото как файл." : "❌ Watermark processing failed. The original is unchanged. Please try again or send the photo as a file." }); } catch {}
+          }
+        })());
+        return new Response("OK");
+      }
       if (action === "ai:remove-bg") {
         const cbId = update.callback_query.id; const lang = update.callback_query.from?.language_code;
         try { await tg(token,"answerCallbackQuery",{callback_query_id:cbId}); } catch {}
@@ -237,7 +253,7 @@ export default {
         return new Response("OK");
       }
       if (action === "filters") { await showFilters(token,chatId); return new Response("OK"); }
-      if (FILTERS[action]) { try { await applyFilter(env,token,chatId,action); } catch(e) { await tg(token,"sendMessage",{chat_id:chatId,text:`❌ ${e.message}`}); } return new Response("OK"); }
+      if (FILTERS[action]) { try { await applyFilter(env,token,chatId,action,update.callback_query.from?.language_code); } catch(e) { await tg(token,"sendMessage",{chat_id:chatId,text:`❌ ${e.message}`}); } return new Response("OK"); }
       if (action === "premium") { await sendPremium(token,chatId,250); return new Response("OK"); }
       if (action === "admin") { await adminPanel(env,token,chatId); return new Response("OK"); }
       if (action === "admin:grant" && isAdmin(chatId,env)) { await clearAdminTarget(env,chatId); await grantPrompt(env,token,chatId,false); return new Response("OK"); }
