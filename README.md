@@ -1,1 +1,44 @@
-# IPX-LAB
+# IPX LAB
+
+Telegram photo editor running on Cloudflare Workers, with Images, Workers AI, and D1 bindings.
+
+## Plans
+
+| Plan | 30-day price | Standard edits/day | Background removals/day | AI Upscale + Watermark Removal/day |
+| --- | ---: | ---: | ---: | ---: |
+| Free | 0 Stars | 5 | 1 | Not available |
+| Plus | 250 Stars | 3000 | 3000 | Not available |
+| Ultra | 500 Stars | 3000 | 3000 | 10 combined |
+| Administrator | Free, no expiry | Unlimited | Unlimited | Unlimited |
+
+Limits reset at 00:00 UTC. Standard edits include filters. Limits count submitted processing requests, including unsuccessful AI attempts. Old active `premium` records are recognized as Plus, preserving their expiry. Paid plans are one-time 30-day Stars purchases, renewed manually; renewal/upgrade adds 30 days to remaining paid time. The administrator can set or revoke any plan from `/admin`, by Telegram user ID or known username, with a custom day count or no expiry. Admin access stays Ultra with no expiry.
+
+Ultra AI Upscale uses the Cloudflare Images ESRGAN `fit: { mode: "contain", upscale: "generate" }` option, with 2x and 4x choices, PNG output and safety caps (24 MP, 8192px, Telegram upload size). Large inputs may receive a smaller actual scale; it is displayed in the result. It never silently falls back to bicubic interpolation. AI cannot guarantee that generated details exactly match reality.
+
+## Before enabling paid/Ultra tools
+
+A public Telegram webhook must be authenticated; otherwise forged updates could create fake subscription events or impersonate admins. Set the same randomly generated secret (32+ URL-safe characters recommended, A-Z/a-z/0-9/_/- only) both in Cloudflare Worker secret `TELEGRAM_WEBHOOK_SECRET` and in Telegram's `setWebhook` `secret_token` parameter. Preserve your existing webhook URL and configured update types, and do not drop pending updates. Cloudflare API deployment token and Telegram webhook secret are **different** credentials. Never commit either one, or the Telegram bot token, into the repository.
+
+For example, after authenticating the Wrangler CLI locally, run `npx wrangler secret put TELEGRAM_WEBHOOK_SECRET` and enter the generated secret privately. To set the Telegram side, use the existing webhook URL and the bot token from your own secure environment (not in chat or source code):
+
+```sh
+# Set these variables securely in your shell first: BOT_TOKEN, WEBHOOK_URL, WEBHOOK_SECRET
+# WEBHOOK_SECRET must be identical to TELEGRAM_WEBHOOK_SECRET in Cloudflare.
+curl --fail --silent --show-error \
+  -X POST "https://api.telegram.org/bot${BOT_TOKEN}/setWebhook" \
+  --data-urlencode "url=${WEBHOOK_URL}" \
+  --data-urlencode "secret_token=${WEBHOOK_SECRET}" \
+  --data-urlencode "drop_pending_updates=false"
+```
+
+Once the secret is configured, POST requests with a wrong or missing secret header are rejected. Until configured, existing regular tools continue working, but new purchases, Ultra AI processing, and admin plan changes stay locked to avoid unauthenticated access. Successful payment updates received during this time are returned as retryable failures. Verify the webhook on Telegram before opening sales. Keep `TELEGRAM_BOT_TOKEN` and `ADMIN_TELEGRAM_ID` as Worker configuration as before. No destructive DB migration is required: schema initialization creates one additive `plan_payments` receipt table for idempotent purchases.
+
+## Local verification
+
+Use Node.js 24+:
+
+```sh
+node --test tests/*.test.mjs
+```
+
+The tests exercise the subscription rules on SQLite/D1-compatible statements and use mocked Telegram/Cloudflare services for worker integration. Live provider deployments and image-model quality still require a test on the configured Worker.

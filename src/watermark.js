@@ -1,4 +1,5 @@
-import { consumeAiOperation } from "./db.js";
+import { consumeAiOperation, getEntitlement } from "./db.js";
+import { limitNotice } from "./plans.js";
 import { prepareImage } from "./orientation.js";
 
 // Native Workers AI models: no new provider credentials or infrastructure.
@@ -186,6 +187,8 @@ export async function removeWatermark(env, token, chatId, language, menu) {
   const ru = /^(ru|uk|be)/i.test(String(language || ""));
   const t = (en, russian) => ru ? russian : en;
   const send = (text, reply_markup) => telegram(token, "sendMessage", { chat_id: chatId, text, ...(reply_markup ? { reply_markup } : {}) });
+  const entitlement = await getEntitlement(env, chatId);
+  if (entitlement.plan !== "ultra") { const notice = limitNotice({ reason: "tier", plan: entitlement.plan }, ru); await send(notice.text, notice.reply_markup); return; }
   if (!env.DB || !env.AI || !env.IMAGES) throw new Error("Watermark AI bindings unavailable");
   const id = String(chatId);
   const source = await env.DB.prepare("SELECT file_id FROM source_images WHERE telegram_id=?").bind(id).first();
@@ -193,7 +196,8 @@ export async function removeWatermark(env, token, chatId, language, menu) {
   if (!fileId) { await send(t("📸 Send a photo first.", "📸 Сначала отправьте фото.")); return; }
   const usage = await consumeAiOperation(env, chatId, "remove-watermark");
   if (!usage.allowed) {
-    await send(usage.premium ? t("🔒 Your daily Premium AI limit has been reached.", "🔒 Дневной лимит Premium AI исчерпан.") : t("🔒 You have used all 5 free AI operations in the last 7 days.", "🔒 Вы использовали все 5 бесплатных AI-операций за последние 7 дней."), { inline_keyboard: [[{ text: "⭐ Buy Premium", callback_data: "premium" }]] });
+    const notice = limitNotice(usage, ru);
+    await send(notice.text, notice.reply_markup);
     return;
   }
   await send(t("🔎 Finding and removing the watermark…", "🔎 Ищу и удаляю водяной знак…"));

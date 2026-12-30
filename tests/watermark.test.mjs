@@ -57,16 +57,16 @@ test('worker menus and watermark callback integration', async () => {
   const db = {prepare(sql) {let args=[]; return {bind(...values){args=values;return this;}, async first(){if(sql.includes('source_images'))return current ? {file_id:current} : null;if(sql.includes('FROM ai_usage'))return {count:5};return null;}, async run(){if(sql.includes('INSERT INTO source_images') && !String(args[0]).endsWith(':filter-base')) current=args[1];if(sql.startsWith('UPDATE source_images') && args[2]===current){current=args[0];return {meta:{changes:1}};}return {meta:{changes:0}};}};}};
   const readSize = async (body) => {const b=Buffer.from(await new Response(body).arrayBuffer());if(b[0]===137)return {width:b.readUInt32BE(16),height:b.readUInt32BE(20)};const info=sizes.get(b.toString());assert.ok(info,`Unrecognized mock image ${b}`);return info;};
   const images = {info:readSize,input(body){const ops=[];const d=readSize(body);return {transform(o){transforms.push(o);ops.push(o);return this;},draw(overlay,o){draws.push(o);assert.ok(overlay);return this;},async output({format}){let {width,height}=await d; for(const o of ops){if(o.trim){assert.equal(o.trim.mode,'area');width=o.trim.width;height=o.trim.height;}if(o.width&&o.height){if(o.fit==='squeeze'){width=o.width;height=o.height;}else{const scale=Math.min(1,o.width/width,o.height/height);width=Math.round(width*scale);height=Math.round(height*scale);}}}const bytes=mockBytes(width,height);return {response:()=>new Response(bytes,{headers:{'content-type':format}})};}};}};
-  const env = { DB:db, TELEGRAM_BOT_TOKEN:'test-token', ADMIN_TELEGRAM_ID:'42', IMAGES:images, AI:{async run(model,input){ai.push(model);if(mode==='error')throw new Error('test AI unavailable');if(model.includes('moondream'))return {objects:mode==='success'?[mark]:[]};if(model.includes('gemma'))return {response:'{"objects":[]}'};assert.ok(model.includes('flux-2-klein-9b'));assert.ok(input.multipart.contentType.startsWith('multipart/form-data; boundary='));const parts=await new Response(input.multipart.body,{headers:{'content-type':input.multipart.contentType}}).formData();assert.ok(parts.get('input_image_0') instanceof Blob);assert.ok(parts.get('prompt').includes('ONLY'));return {image:mockBytes(Number(parts.get('width')),Number(parts.get('height'))).toString('base64')};}}};
+  const env = { DB:db, TELEGRAM_BOT_TOKEN:'test-token', ADMIN_TELEGRAM_ID:'42', TELEGRAM_WEBHOOK_SECRET:'test-secret', IMAGES:images, AI:{async run(model,input){ai.push(model);if(mode==='error')throw new Error('test AI unavailable');if(model.includes('moondream'))return {objects:mode==='success'?[mark]:[]};if(model.includes('gemma'))return {response:'{"objects":[]}'};assert.ok(model.includes('flux-2-klein-9b'));assert.ok(input.multipart.contentType.startsWith('multipart/form-data; boundary='));const parts=await new Response(input.multipart.body,{headers:{'content-type':input.multipart.contentType}}).formData();assert.ok(parts.get('input_image_0') instanceof Blob);assert.ok(parts.get('prompt').includes('ONLY'));return {image:mockBytes(Number(parts.get('width')),Number(parts.get('height'))).toString('base64')};}}};
   const ctx = {waitUntil(p){pending.push(p);}};
-  const run = async update => { const response=await worker.fetch(new Request('https://worker.test',{method:'POST',body:JSON.stringify(update)}),env,ctx);assert.equal(response.status,200);await Promise.all(pending.splice(0));};
+  const run = async update => { const response=await worker.fetch(new Request('https://worker.test',{method:'POST',headers:{'X-Telegram-Bot-Api-Secret-Token':'test-secret'},body:JSON.stringify(update)}),env,ctx);assert.equal(response.status,200);await Promise.all(pending.splice(0));};
   const chat={id:42}, from={id:42,language_code:'ru'};
   const click = data => ({callback_query:{id:'query',data,from,message:{message_id:7,chat}}});
   try {
     await run({message:{chat,from,photo:[{file_id:'original'}]}});
     const menu=calls.find(c=>c.method==='sendPhoto').body.reply_markup.inline_keyboard.flat();
     assert.equal(menu.filter(b=>b.callback_data==='ai:remove-watermark').length,1);
-    assert.equal(menu.find(b=>b.callback_data==='ai:remove-watermark').text,'🧹 Удалить водяной знак');
+    assert.equal(menu.find(b=>b.callback_data==='ai:remove-watermark').text,'🧹 Удалить водяной знак · Ultra');
     assert.ok(menu.some(b=>b.callback_data==='ai:remove-bg'));
     await run(click('resize'));
     assert.ok(!calls.findLast(c=>c.method==='editMessageReplyMarkup').body.reply_markup.inline_keyboard.flat().some(b=>b.callback_data==='ai:remove-watermark'));
@@ -92,7 +92,7 @@ test('worker menus and watermark callback integration', async () => {
     assert.equal(calls.filter(c=>c.method==='sendDocument').length,previouslySent);
     const aiCount=ai.length;
     await run({callback_query:{id:'free',data:'ai:remove-watermark',from:{id:43,language_code:'en'},message:{message_id:8,chat:{id:43}}}});
-    assert.match(calls.findLast(c=>c.method==='sendMessage').body.text,/5 free AI operations/);
+    assert.match(calls.findLast(c=>c.method==='sendMessage').body.text,/Ultra only/);
     assert.equal(ai.length,aiCount);
     current=null;
     await run(click('ai:remove-watermark'));
