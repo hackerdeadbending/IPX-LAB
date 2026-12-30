@@ -55,42 +55,115 @@ export function normalizeBoxes(raw) {
   }
   return boxes;
 }
-function parseVision(result) {
-  const text = result?.response ?? result?.choices?.[0]?.message?.content ?? result?.result?.response;
-  if (typeof text !== "string") throw new Error("Invalid vision response");
-  const first = text.indexOf("{"), last = text.lastIndexOf("}");
-  if (first < 0 || last < first) throw new Error("Missing vision JSON");
-  const parsed = JSON.parse(text.slice(first, last + 1));
-  if (!Array.isArray(parsed.objects)) throw new Error("Missing vision boxes");
-  return normalizeBoxes(parsed.objects);
-}
-async function detect(env, image) {
-  const dataUrl = `data:image/jpeg;base64,${base64(image)}`;
-  let detectedSuccessfully = false;
-  try {
-    const result = await env.AI.run(DETECTOR, { task: "detect", image: dataUrl, target: "digitally overlaid watermark (including faint semi-transparent logo or signature), not real objects or signs in the photographed scene", max_objects: 24, temperature: 0.1 });
-    const raw = result?.objects ?? result?.result?.objects;
-    if (Array.isArray(raw)) {
-      detectedSuccessfully = true;
-      const boxes = normalizeBoxes(raw);
-      if (boxes.length) return boxes;
-    }
-  } catch (error) { console.warn("IPX LAB watermark detection failed", error?.name); }
-  // A second vision model can recover small or faint marks missed by object detection.
-  try {
-    const result = await env.AI.run(VISION, { messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: dataUrl } }, { type: "text", text: 'Locate only digitally superimposed watermarks, semi-transparent stock-photo markings or overlays. Do not select real printed text, clothing, signs or objects from the scene. Return pure JSON {"objects":[{"x_min":0.0,"y_min":0.0,"x_max":0.0,"y_max":0.0}]} with precise tight bounding boxes normalized to fractions from 0 to 1; objects is [] if none are visible.' }] }], max_tokens: 1200, temperature: 0, chat_template_kwargs: { enable_thinking: false } });
-    return parseVision(result);
-  } catch (error) {
-    console.warn("IPX LAB watermark fallback detection failed", error?.name);
-    if (!detectedSuccessfully) throw new Error("Watermark detector unavailable");
-    return [];
+// Moondream returns normalized floats. Vision LLMs can use either normalized
+// fractions or explicit 0–1000 image coordinates; never guess pixel coordinates.
+export function parseVision(result) {
+  let payload = result?.response ?? result?.answer ?? result?.choices?.[0]?.message?.content ?? result?.result?.response ?? result?.result?.answer ?? result;
+  if (Array.isArray(payload) && payload.some(x => x?.type === "text")) payload = payload.filter(x => x?.type === "text").map(x => x.text).join("\n");
+  if (typeof payload === "string") {
+    const first = payload.indexOf("{"), last = payload.lastIndexOf("}");
+    const startArray = payload.indexOf("[");
+    if (startArray >= 0 && (first < 0 || startArray < first)) payload = JSON.parse(payload.slice(startArray, payload.lastIndexOf("]") + 1));
+    else if (first >= 0 && last >= first) payload = JSON.parse(payload.slice(first, last + 1));
+    else throw new Error("Missing vision JSON");
   }
+  const raw = Array.isArray(payload) ? payload : payload?.objects ?? payload?.boxes ?? payload?.watermarks;
+  if (!Array.isArray(raw)) throw new Error("Missing vision boxes");
+  const sample = raw.flatMap(b => {
+    const v=b?.box_2d ?? b?.box ?? b?.bbox ?? b;
+    return Array.isArray(v) ? v : [v?.x_min ?? v?.xmin, v?.y_min ?? v?.ymin, v?.x_max ?? v?.xmax, v?.y_max ?? v?.ymax];
+  }).filter(Number.isFinite);
+  const scale = payload?.coordinate_scale === 1000 || payload?.coordinate_scale === "1000" ? 1000 :
+    payload?.coordinate_scale === 1 || payload?.coordinate_scale === "1" ? 1 :
+    sample.some(v => v > 1) && sample.every(v => v >= 0 && v <= 1000) ? 1000 : 1;
+  const converted = raw.map(item => {
+    const b = item?.box_2d ?? item?.box ?? item?.bbox ?? item;
+    let v = Array.isArray(b) ? b.slice(0,4) : [b?.x_min ?? b?.xmin, b?.y_min ?? b?.ymin, b?.x_max ?? b?.xmax, b?.y_max ?? b?.ymax];
+    if (item?.box_2d && v.length === 4) v = [v[1],v[0],v[3],v[2]]; // native yxyx
+    return v.map(n => typeof n === "number" ? n / scale : NaN);
+  });
+  const boxes = normalizeBoxes(converted);
+  return { boxes, present: boxes.length > 0 || payload?.present === true, repeated: boxes.length >= 3 || payload?.repeated === true };
+}
+const VISION_PROMPT = 'Inspect the image for digitally added watermark text, logos, signatures or stock-photo overlays, including faint, diagonal, repeated, and partially clipped words at every edge. Look at text above the pixels, not text physically present in the scene. The image may contain a repeating grid of identical lettering; count every visible instance, not only the first. Return JSON only: {"present":true,"repeated":true,"coordinate_scale":1000,"objects":[{"x_min":100,"y_min":200,"x_max":300,"y_max":260}]} where each number is an integer from 0 to 1000 measured separately from the top-left, and every object is a tight rectangle enclosing one visible mark. For no watermark set present:false, repeated:false, objects:[]. If visible but rectangles uncertain, set present:true and objects:[].';
+const dataUrl = image => `data:image/jpeg;base64,${base64(image)}`;
+const areaOf = b => (b.x2-b.x1)*(b.y2-b.y1);
+export function mergeBoxes(boxes, max=48) {
+  const result=[];
+  // Larger boxes first: overlapping detections from multiple tiles are merged,
+  // but disjoint instances of repetitive text are kept separate.
+  for (const b of [...boxes].sort((a,b)=>areaOf(b)-areaOf(a))) {
+    if (areaOf(b) > .35 || areaOf(b) < .000008) continue;
+    const i=result.findIndex(r=>{
+      const intersection=Math.max(0,Math.min(r.x2,b.x2)-Math.max(r.x1,b.x1))*Math.max(0,Math.min(r.y2,b.y2)-Math.max(r.y1,b.y1));
+      return intersection / Math.min(areaOf(r),areaOf(b)) > .62 || intersection/(areaOf(r)+areaOf(b)-intersection)>.42;
+    });
+    if(i<0) result.push({...b});
+    else {
+      const r=result[i], union={x1:Math.min(r.x1,b.x1),y1:Math.min(r.y1,b.y1),x2:Math.max(r.x2,b.x2),y2:Math.max(r.y2,b.y2)};
+      // Avoid chaining adjacent unrelated instances into an oversized patch.
+      if (areaOf(union) <= Math.max(areaOf(r),areaOf(b))*1.65) result[i]=union;
+    }
+  }
+  return result.slice(0,max);
+}
+async function nativeDetect(env,image,target="watermark") {
+  const r=await env.AI.run(DETECTOR,{task:"detect",image:dataUrl(image),target,max_objects:48,temperature:0.1});
+  const raw=r?.objects ?? r?.result?.objects;
+  if(!Array.isArray(raw))throw new Error("Invalid native detection");
+  const boxes=normalizeBoxes(raw);
+  return {boxes,present:boxes.length>0,repeated:boxes.length>=3};
+}
+async function visionDetect(env,image, nativeQuery=false) {
+  const url=dataUrl(image);
+  const r=nativeQuery ? await env.AI.run(DETECTOR,{task:"query",image:url,question:VISION_PROMPT,reasoning:false,temperature:0.1,max_tokens:2400}) :
+    await env.AI.run(VISION,{messages:[{role:"user",content:[{type:"image_url",image_url:{url}},{type:"text",text:VISION_PROMPT}]}],max_completion_tokens:2400,temperature:0,chat_template_kwargs:{enable_thinking:false}});
+  return parseVision(r);
+}
+export function tileRegions(width,height) {
+  const w=Math.min(width,Math.ceil(width*.68)),h=Math.min(height,Math.ceil(height*.68));
+  return [...new Set([0,width-w])].flatMap(x=>[...new Set([0,height-h])].map(y=>({x,y,width:w,height:h})));
+}
+export function mapTileBoxes(boxes,tile,width,height) {
+  return boxes.map(b=>({x1:(tile.x+b.x1*tile.width)/width,y1:(tile.y+b.y1*tile.height)/height,x2:(tile.x+b.x2*tile.width)/width,y2:(tile.y+b.y2*tile.height)/height}));
+}
+async function detect(env, image, original, width, height) {
+  let successful=0, positiveScans=0, present=false, repeated=false, boxes=[];
+  const accept=r=>{
+    successful++; if(r.present)positiveScans++; present ||=r.present; repeated ||=r.repeated; boxes.push(...r.boxes);
+  };
+  const safe=async job=>{try { return await job(); } catch(error){console.warn("IPX LAB watermark scan unavailable", error?.name);return null;}};
+  for(const r of await Promise.all([safe(()=>nativeDetect(env,image)),safe(()=>visionDetect(env,image))]))if(r)accept(r);
+  boxes=mergeBoxes(boxes);
+  // One extra visual/OCR-style interrogation when the first two disagree or
+  // report a visible watermark without usable coordinates.
+  if(!boxes.length) { const r=await safe(()=>visionDetect(env,image,true));if(r)accept(r); }
+  boxes=mergeBoxes(boxes);
+  if(!boxes.length || repeated || boxes.length>=3){
+    // Work on overlapping, high-res crops of the correctly oriented original,
+    // so small/faint words and clipped marks are visible at the edges.
+    const tiles=await Promise.all(tileRegions(width,height).map(tile=>safe(async()=>{
+        const crop=await outputBytes(env.IMAGES.input(stream(original)).transform({trim:{mode:"area",left:tile.x,top:tile.y,width:tile.width,height:tile.height},width:1024,height:1024,fit:"scale-down"}),"image/jpeg",96);
+        let local=await safe(()=>nativeDetect(env,crop,"watermark text"));
+        // Gemini/Gemma-style localization is a second chance for tiled marks.
+        if(!local?.boxes.length){
+          const q=await safe(()=>visionDetect(env,crop));
+          if(q)local={boxes:q.boxes,present:!!(local?.present||q.present),repeated:!!(local?.repeated||q.repeated)};
+        }
+        if(!local)throw new Error("Tile detection unavailable");
+        return {...local,boxes:mapTileBoxes(local.boxes,tile,width,height)};
+      })));
+    for(const r of tiles)if(r)accept(r);
+    boxes=mergeBoxes(boxes);
+  }
+  if(!successful)throw new Error("Watermark detector unavailable");
+  return {boxes,present:present||boxes.length>0,repeated:repeated||boxes.length>=3,positiveScans};
 }
 
 // Make a contextual crop that encloses all target regions, with generous surrounding texture.
 // A tight repair region plus a soft alpha edge protects everything outside the watermark.
 export function planRepair(boxes, width, height) {
-  if (!boxes.length || boxes.length > 24) return null;
+  if (!boxes.length || boxes.length > 48) return null;
   const regions = boxes.map(b => {
     const x1 = Math.floor(b.x1 * width), y1 = Math.floor(b.y1 * height), x2 = Math.ceil(b.x2 * width), y2 = Math.ceil(b.y2 * height);
     const p = Math.max(2, Math.round(Math.min(width, height) * 0.003), Math.round(Math.min(x2 - x1, y2 - y1) * 0.10));
@@ -156,7 +229,7 @@ export async function makeAlphaMask(plan, width, height) {
   return new Uint8Array(await new Blob(chunks).arrayBuffer());
 }
 
-async function reconstruct(env, original, plan) {
+async function reconstruct(env, original, plan, wholeFrame=false) {
   // Crop at original resolution before reducing the AI reference, so a small mark gets a full
   // high-resolution repair rather than being lost when the whole photo is downsampled.
   // Rectangle trim preserves exactly the contextual patch; the final canvas is not cropped.
@@ -169,7 +242,7 @@ async function reconstruct(env, original, plan) {
   const rects = plan.regions.map(r => [r.x1 - plan.x, r.y1 - plan.y, r.x2 - plan.x, r.y2 - plan.y].map((n, i) => Math.round(n / (i % 2 ? plan.height : plan.width) * 100)));
   const form = new FormData();
   form.append("input_image_0", new Blob([crop], { type: "image/jpeg" }), "reference.jpg");
-  form.append("prompt", `Precisely retouch the supplied photograph. Remove ONLY the superimposed watermark overlay in these bounding rectangles, expressed as left, top, right, bottom percentages of this image: ${JSON.stringify(rects)}. Fill the missing details with the adjacent original texture, structure, lighting and colors. Preserve framing, geometry, people, faces, hair, clothing and every other object. Do not add text, alter the composition, zoom or restyle. Produce the same photograph without the overlay.`);
+  form.append("prompt", wholeFrame ? "Remove all digitally superimposed watermarks, every repeated faint diagonal word, logo and clipped watermark even at the edges of the photograph. Preserve exactly the original composition, geometry, objects, faces, colors, lighting and details. Do not crop, zoom, add new elements, change style or remove text that is physically part of the scene. Only retouch the overlay." : `Precisely retouch the supplied photograph. Remove ONLY the superimposed watermark overlay in these bounding rectangles, expressed as left, top, right, bottom percentages of this image: ${JSON.stringify(rects)}. Fill the missing details with the adjacent original texture, structure, lighting and colors. Preserve framing, geometry, people, faces, hair, clothing and every other object. Do not add text, alter the composition, zoom or restyle. Produce the same photograph without the overlay.`);
   form.append("width", String(width)); form.append("height", String(height));
   const multipart = new Response(form);
   const result = await env.AI.run(EDITOR, { multipart: { body: multipart.body, contentType: multipart.headers.get("content-type") } });
@@ -178,6 +251,7 @@ async function reconstruct(env, original, plan) {
   if (Math.abs(d.width / d.height - ratio) / ratio > 0.15) throw new Error("AI returned an incompatible aspect ratio");
   // Use only pixels inside feathered target regions. Cloudflare's 'in' composite clips
   // the generated image to the alpha of the mask; the original is then the base canvas.
+  if(wholeFrame) return outputBytes(env.IMAGES.input(stream(generated)).transform({width:plan.width,height:plan.height,fit:"squeeze"}),"image/png");
   const mask = await makeAlphaMask(plan, d.width, d.height);
   const patch = await outputBytes(env.IMAGES.input(stream(mask)).draw(env.IMAGES.input(stream(generated)), { top: 0, left: 0, composite: "in" }), "image/png");
   return outputBytes(env.IMAGES.input(stream(original)).draw(env.IMAGES.input(stream(patch)).transform({ width: plan.width, height: plan.height, fit: "squeeze" }), { top: plan.y, left: plan.x, composite: "over" }), "image/png");
@@ -213,17 +287,46 @@ export async function removeWatermark(env, token, chatId, language, menu) {
   if (original.length >= MAX_DOCUMENT_BYTES) throw new Error("Source image exceeds the processing size limit");
   const { width, height } = dimensions(await env.IMAGES.info(stream(original)));
   const preview = await outputBytes(env.IMAGES.input(stream(original)).transform({ width: 1600, height: 1600, fit: "scale-down" }), "image/jpeg", 95);
-  const boxes = await detect(env, preview);
-  if (!boxes.length) { await send(t("🔎 No clear watermark detected. The original was not changed. Try a clearer image sent as a file.", "🔎 Не удалось уверенно найти водяной знак. Оригинал не изменён. Попробуйте отправить более чёткое изображение как файл.")); return; }
-  const plan = planRepair(boxes, width, height);
-  if (!plan) { await send(t("⚠️ The detected region is too large to restore reliably. The original was not changed.", "⚠️ Область водяного знака слишком большая для надёжного восстановления. Оригинал не изменён.")); return; }
-  const output = await reconstruct(env, original, plan);
+  const detection = await detect(env, preview, original, width, height);
+  const boxes = detection.boxes;
+  if (!boxes.length && !detection.present) { await send(t("🔎 No clear watermark detected. The original was not changed. Try a clearer image sent as a file.", "🔎 Не удалось уверенно найти водяной знак. Оригинал не изменён. Попробуйте отправить более чёткое изображение как файл.")); return; }
+  let plan = planRepair(boxes, width, height);
+  // Visible repeated text can cover too much of the frame for conservative
+  // localized masking. Offer the AI restoration only when vision confirms a mark.
+  const wholeFrame = !plan;
+  if(wholeFrame && (!detection.repeated || (detection.positiveScans<2 && boxes.length<3) || Math.max(width,height)>1600)) {
+    await send(t("⚠️ A watermark is visible, but a safe repair region could not be located. The original was not changed.", "⚠️ Водяной знак найден, но не удалось определить безопасную область восстановления. Оригинал не изменён.")); return;
+  }
+  if (wholeFrame) plan={x:0,y:0,width,height,regions:[]};
+  let output = await reconstruct(env, original, plan, wholeFrame);
+  let residual = false, verified = false;
+  if (detection.repeated || wholeFrame) {
+    // One bounded verification and optional localized touch-up of remaining marks.
+    // Never claim perfect removal from an unverified generation.
+    try {
+      const after = await outputBytes(env.IMAGES.input(stream(output)).transform({width:1600,height:1600,fit:"scale-down"}),"image/jpeg",95);
+      let check=await visionDetect(env,after);
+      if(check.present && check.boxes.length && !wholeFrame){
+        const touchup=planRepair(mergeBoxes(check.boxes),width,height);
+        if(touchup){
+          output=await reconstruct(env,output,touchup);
+          const again=await outputBytes(env.IMAGES.input(stream(output)).transform({width:1600,height:1600,fit:"scale-down"}),"image/jpeg",95);
+          check=await visionDetect(env,again);
+        }
+      }
+      residual=check.present;verified=true;
+    } catch { console.warn("IPX LAB watermark verification unavailable"); }
+  }
   const finalSize = dimensions(await env.IMAGES.info(stream(output)));
   if (finalSize.width !== width || finalSize.height !== height || output.length >= MAX_DOCUMENT_BYTES) throw new Error("Unexpected result dimensions or file size");
   const form = new FormData();
   form.append("chat_id", id);
   form.append("document", new Blob([output], { type: "image/png" }), "ipx-lab-watermark-removed.png");
-  form.append("caption", t("🧹 Watermark removal complete\n\nPNG · original resolution. You can continue editing the result. Use only on images you own or may edit.", "🧹 Удаление водяного знака завершено\n\nPNG · исходное разрешение. Можно продолжать редактирование. Используйте только на своих или разрешённых к редактированию изображениях."));
+  const resultText = residual ? t("⚠️ AI retouched the image, but some watermark traces may remain.", "⚠️ ИИ обработал фото, но некоторые следы водяного знака могут остаться.") :
+    t("🧹 Watermark removal complete", "🧹 Удаление водяного знака завершено");
+  const qualityNote=wholeFrame ? t("\nAI restored the full frame; fine details may differ.", "\nИИ восстановил весь кадр: мелкие детали могут отличаться.") : "";
+  const verificationNote=(detection.repeated||wholeFrame)&&!verified ? t("\nAutomatic result verification unavailable.", "\nАвтоматическая проверка результата недоступна.") : "";
+  form.append("caption", resultText+qualityNote+verificationNote+t("\n\nPNG · original resolution. Use only on images you own or may edit.", "\n\nPNG · исходное разрешение. Используйте только на своих или разрешённых к редактированию изображениях."));
   form.append("reply_markup", JSON.stringify(menu(ru)));
   form.append("disable_content_type_detection", "true");
   const sent = await telegram(token, "sendDocument", form);
