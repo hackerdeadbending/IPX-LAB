@@ -17,6 +17,9 @@ Ultra AI Upscale uses the Cloudflare Images ESRGAN `fit: { mode: "contain", upsc
 
 ## Before enabling paid/Ultra tools
 
+The production Worker config enables a one-time automatic webhook registration at its existing HTTPS origin. It derives a separate webhook secret with HMAC-SHA-256 from the encrypted bot token. The first unsigned POST triggers only a rate-limited registration of the unchanged existing Telegram URL (no update processing, no pending update deletion); Telegram retries with the new header. A D1 `webhook_auth_state` table tracks completion without storing the secret. An explicitly configured `TELEGRAM_WEBHOOK_SECRET` overrides this mechanism. To operate manually, remove `TELEGRAM_WEBHOOK_AUTO_ORIGIN` and follow the instructions below.
+
+
 A public Telegram webhook must be authenticated; otherwise forged updates could create fake subscription events or impersonate admins. Set the same randomly generated secret (32+ URL-safe characters recommended, A-Z/a-z/0-9/_/- only) both in Cloudflare Worker secret `TELEGRAM_WEBHOOK_SECRET` and in Telegram's `setWebhook` `secret_token` parameter. Preserve your existing webhook URL and configured update types, and do not drop pending updates. Cloudflare API deployment token and Telegram webhook secret are **different** credentials. Never commit either one, or the Telegram bot token, into the repository.
 
 For example, after authenticating the Wrangler CLI locally, run `npx wrangler secret put TELEGRAM_WEBHOOK_SECRET` and enter the generated secret privately. To set the Telegram side, use the existing webhook URL and the bot token from your own secure environment (not in chat or source code):

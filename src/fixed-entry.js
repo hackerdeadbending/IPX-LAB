@@ -1,5 +1,6 @@
 import currentWorker from "./features.js";
 import baseWorker from "./entry.js";
+import { authenticateWebhook } from "./webhook-auth.js";
 
 const MAIN_ACTIONS = new Set(["resize", "exact-size", "compress", "convert", "crop", "safe-share", "metadata", "info"]);
 
@@ -40,9 +41,9 @@ function patchTelegramRequest(input, init) {
 export default {
   async fetch(request, env, ctx) {
     if (request.method === "POST") {
-      // Set this same secret in Telegram setWebhook and the Worker. Until configured,
-      // ordinary editing stays available, but purchases, Ultra AI and admin grants are locked.
-      if (env.TELEGRAM_WEBHOOK_SECRET && request.headers.get("X-Telegram-Bot-Api-Secret-Token") !== env.TELEGRAM_WEBHOOK_SECRET) return new Response("Unauthorized",{status:401});
+      const auth = await authenticateWebhook(request, env);
+      if (auth.response) return auth.response;
+      env = auth.env;
       try {
         const update = await request.clone().json();
         const chatId = update?.message?.chat?.id || update?.callback_query?.message?.chat?.id;

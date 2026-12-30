@@ -2,6 +2,9 @@ name = "ipx-lab"
 main = "src/fixed-entry.js"
 compatibility_date = "2026-09-12"
 
+[vars]
+TELEGRAM_WEBHOOK_AUTO_ORIGIN = "https://ipx-lab.solopro-laf.workers.dev"
+
 [images]
 binding = "IMAGES"
 
