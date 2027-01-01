@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { PLANS, effectivePlan, paymentPlan } from '../src/plans.js';
 import { registerUser, getEntitlement, consumeOperation, consumeAiOperation, grantPlan, activatePayment } from '../src/db.js';
-import { upscaleTarget, retryTarget, outputEncoding } from '../src/upscale.js';
+import { upscaleTarget, retryTarget, outputEncoding, usesHybrid, aiWorkingSize } from '../src/upscale.js';
 import worker from '../src/fixed-entry.js';
 
 // Real SQLite queries, with a thin D1 adapter that commits batches atomically.
@@ -81,6 +81,10 @@ test('ESRGAN target calculations preserve aspect and cap large images',()=>{
   assert.equal(outputEncoding('image/png',large).format,'image/webp');
   assert.equal(outputEncoding('image/png',upscaleTarget(800,600,2)).format,'image/png');
   assert.equal(outputEncoding('image/png',upscaleTarget(800,600,2),true).format,'image/webp');
+  assert.equal(usesHybrid({width:2800,height:1750},large),true);
+  assert.equal(usesHybrid({width:800,height:600},upscaleTarget(800,600,2)),false);
+  assert.deepEqual(aiWorkingSize(2800,1750),{width:1000,height:625});
+  assert.deepEqual(aiWorkingSize(1750,2800,768),{width:480,height:768});
 });
 
 test('worker protects Ultra and admin callbacks, issues correct invoices, activates plans, runs ESRGAN',async()=>{
@@ -98,9 +102,11 @@ test('worker protects Ultra and admin callbacks, issues correct invoices, activa
     draw(overlay,op){assert.ok(overlay);draws.push(op);return this;},
     async output(opts){
       outputs.push(opts);const base=await original,resize=ops.findLast(x=>x.width&&x.height)||{};
-      if(failNext==='always')throw new Error('test persistent provider failure');
-      if(failNext==='provider'){failNext=null;throw new Error('test provider unsupported dimensions');}
-      if(failNext==='size'){failNext=null;return {response:()=>new Response('oversized',{headers:{'content-length':'21000000'}})};}
+      const isAI=ops.some(x=>x.fit?.upscale==='generate');
+      if(isAI && Math.max(base.width,base.height)>2000)throw Object.assign(new Error('IMAGES_TRANSFORM_ERROR 9401'),{code:9401});
+      if(failNext==='always')throw Object.assign(new Error('test persistent provider failure'),{code:9529});
+      if(failNext==='provider'&&isAI){failNext=null;throw Object.assign(new Error('test provider busy'),{code:9529});}
+      if(failNext==='size'&&resize.width*resize.height>8e6){failNext=null;return {response:()=>new Response('oversized',{headers:{'content-length':'21000000'}})};}
       return {response:()=>new Response(bytes(resize.width||base.width,resize.height||base.height,opts.format),{headers:{'content-type':opts.format}})};
     }
   };}};
@@ -139,7 +145,7 @@ test('worker protects Ultra and admin callbacks, issues correct invoices, activa
     await run(cb(20202,'ai:upscale'));assert.ok(last('sendMessage').reply_markup.inline_keyboard.flat().some(x=>x.callback_data==='ai:upscale:4'));
     await run(cb(20202,'ai:upscale:2'));assert.ok(transforms.some(x=>x.fit?.upscale==='generate'));assert.match(last('sendDocument').get('document').name,/1600x1200/);
     assert.equal(sql.prepare('SELECT file_id FROM source_images WHERE telegram_id=?').get('20202').file_id,'upscaled');
-    assert.ok(draws.some(x=>x.composite==='atop'&&x.opacity===.62));
+    assert.ok(draws.some(x=>x.composite==='atop'&&x.opacity===.45));
     assert.ok(transforms.some(x=>x.sharpen?.mode==='gaussian'&&x.sharpen.amount<1));
     assert.equal(last('sendDocument').get('document').type,'image/png');
     // Simulate the reported 2.21x large-photo request: provider rejects first
@@ -147,6 +153,14 @@ test('worker protects Ultra and admin callbacks, issues correct invoices, activa
     source={width:2800,height:1750,format:'image/jpeg'};
     await run({message:{chat:{id:20202},from:{id:20202,language_code:'en'},photo:[{file_id:'large-original'}]}});
     let prior=transforms.filter(x=>x.fit?.upscale==='generate').length;
+    await run(cb(20202,'ai:upscale:4'));
+    assert.equal(transforms.filter(x=>x.fit?.upscale==='generate').length-prior,1);
+    assert.ok(transforms.some(x=>x.width===2000&&x.height===1250&&x.fit?.upscale==='generate'));
+    assert.ok(draws.some(x=>x.composite==='atop'&&x.opacity===.30));
+    assert.match(last('sendDocument').get('caption'),/AI-assisted enhancement/);
+    assert.match(last('sendDocument').get('caption'),/2.21×/);
+    await run({message:{chat:{id:20202},from:{id:20202,language_code:'en'},photo:[{file_id:'large-retry'}]}});
+    prior=transforms.filter(x=>x.fit?.upscale==='generate').length;
     failNext='provider'; await run(cb(20202,'ai:upscale:4'));
     assert.equal(transforms.filter(x=>x.fit?.upscale==='generate').length-prior,2);
     assert.equal(last('sendDocument').get('document').type,'image/jpeg');
@@ -157,8 +171,10 @@ test('worker protects Ultra and admin callbacks, issues correct invoices, activa
     // Oversized PNG/output is also recovered without an additional quota draw;
     // the original source is only replaced after successful delivery.
     await run({message:{chat:{id:20202},from:{id:20202,language_code:'en'},photo:[{file_id:'large-second'}]}});
-    prior=draws.length;failNext='size';await run(cb(20202,'ai:upscale:4'));
+    prior=draws.length;const aiBefore=transforms.filter(x=>x.fit?.upscale==='generate').length;
+    failNext='size';await run(cb(20202,'ai:upscale:4'));
     assert.equal(draws.length-prior,2);
+    assert.equal(transforms.filter(x=>x.fit?.upscale==='generate').length-aiBefore,1);
     assert.equal(last('sendDocument').get('document').type,'image/jpeg');
     assert.equal(sql.prepare('SELECT file_id FROM source_images WHERE telegram_id=?').get('20202').file_id,'upscaled');
     assert.equal((await getEntitlement(env,20202)).plan,'ultra');
@@ -167,6 +183,6 @@ test('worker protects Ultra and admin callbacks, issues correct invoices, activa
     failNext='always';await run(cb(20202,'ai:upscale:4'));failNext=null;
     assert.equal(calls.filter(x=>x.method==='sendDocument').length,documentsBefore);
     assert.equal(sql.prepare('SELECT file_id FROM source_images WHERE telegram_id=?').get('20202').file_id,'retain-original');
-    assert.match(last('sendMessage').text,/AI-PROVIDER/);
+    assert.match(last('sendMessage').text,/AI-PROVIDER-9529/);
   } finally {globalThis.fetch=oldFetch;}
 });
