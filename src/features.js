@@ -87,7 +87,7 @@ async function requireUltra(env,token,chatId,language) {
 }
 async function upscaleMenu(token,chatId,language) {
   const ru=isRussian(language);
-  await tg(token,"sendMessage",{chat_id:chatId,text:ru?"✨ AI-апскейл Ultra\nУвеличение и восстановление деталей с ESRGAN. Выберите масштаб; большие фото ограничены 24 МП и 8192 px.":"✨ Ultra AI Upscale\nEnhance details with ESRGAN. Choose a scale; large photos are capped at 24 MP and 8192 px.",reply_markup:{inline_keyboard:[[{text:"✨ ×2",callback_data:"ai:upscale:2"},{text:"✨ ×4",callback_data:"ai:upscale:4"}],[{text:ru?"↩️ Назад":"↩️ Back",callback_data:"back"}]]}});
+  await tg(token,"sendMessage",{chat_id:chatId,text:ru?"✨ AI-апскейл Ultra\nЕстественная детализация: ESRGAN + исходная текстура, мягкая резкость. Выберите масштаб; до 24 МП и 8192 px. При необходимости масштаб автоматически уменьшается.":"✨ Ultra AI Upscale\nNatural details: ESRGAN + original texture and gentle sharpening. Choose a scale; up to 24 MP and 8192 px. Scale may be reduced automatically.",reply_markup:{inline_keyboard:[[{text:"✨ ×2",callback_data:"ai:upscale:2"},{text:"✨ ×4",callback_data:"ai:upscale:4"}],[{text:ru?"↩️ Назад":"↩️ Back",callback_data:"back"}]]}});
 }
 async function showFilters(token, chatId) {
   await tg(token, "sendMessage", { chat_id: chatId, text: "🎬 Filters\n\nGive your photo a cinematic, film or professional look.", reply_markup: { inline_keyboard: [[{text:"🎬 Cinema",callback_data:"filter:cinema"},{text:"🌑 Dark Cinema",callback_data:"filter:dark-cinema"}],[{text:"🌅 Golden Hour",callback_data:"filter:golden"},{text:"🌃 Night Film",callback_data:"filter:night"}],[{text:"🟠 Warm Film",callback_data:"filter:warm"},{text:"🔵 Cold Film",callback_data:"filter:cold"}],[{text:"🎞 35mm",callback_data:"filter:35mm"},{text:"📽 Vintage Film",callback_data:"filter:vintage"}],[{text:"🖤 Noir",callback_data:"filter:noir"},{text:"🌫 Moody",callback_data:"filter:moody"}],[{text:"⚫ Black & White",callback_data:"filter:bw"},{text:"🎭 Dramatic B&W",callback_data:"filter:dramatic-bw"}],[{text:"↩️ Back",callback_data:"back"}]] } });
@@ -301,7 +301,11 @@ export default {
         if(!await requireUltra(env,token,chatId,lang))return new Response("OK");
         if(action==="ai:upscale"){await upscaleMenu(token,chatId,lang);return new Response("OK");}
         const amount=Number(action.split(":").at(-1));
-        ctx.waitUntil((async()=>{try{await upscalePhoto(env,token,chatId,amount,lang,ru=>mainMenuMarkup(ru,env,chatId));}catch(error){console.error("IPX LAB upscale error",error?.name);try{await tg(token,"sendMessage",{chat_id:chatId,text:isRussian(lang)?"❌ AI-апскейл не удался. Исходное фото сохранено. Попробуйте меньший масштаб или другое фото.":"❌ AI upscale failed. The original is unchanged. Try a smaller scale or another photo."});}catch{}}})());
+        ctx.waitUntil((async()=>{try{await upscalePhoto(env,token,chatId,amount,lang,ru=>mainMenuMarkup(ru,env,chatId));}catch(error){
+          console.error("IPX LAB upscale error",error?.name);
+          const diagnostic=["provider","provider-response","read-result","file-size","inspect-result","dimensions"].includes(error?.stage) ? "\nAI-"+error.stage.toUpperCase() : "";
+          try{await tg(token,"sendMessage",{chat_id:chatId,text:(isRussian(lang)?"❌ AI-апскейл не удался даже после повторной попытки. Исходное фото сохранено. Попробуйте меньший масштаб или отправьте фото как файл.":"❌ AI upscale failed. The original is unchanged. Try a smaller scale or send the photo as a file.")+diagnostic});}catch{}
+        }})());
         return new Response("OK");
       }
       if (action === "ai:remove-watermark") {

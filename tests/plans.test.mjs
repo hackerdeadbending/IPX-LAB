@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { PLANS, effectivePlan, paymentPlan } from '../src/plans.js';
 import { registerUser, getEntitlement, consumeOperation, consumeAiOperation, grantPlan, activatePayment } from '../src/db.js';
-import { upscaleTarget } from '../src/upscale.js';
+import { upscaleTarget, retryTarget, outputEncoding } from '../src/upscale.js';
 import worker from '../src/fixed-entry.js';
 
 // Real SQLite queries, with a thin D1 adapter that commits batches atomically.
@@ -73,19 +73,37 @@ test('ESRGAN target calculations preserve aspect and cap large images',()=>{
   assert.deepEqual(upscaleTarget(800,600,2),{width:1600,height:1200,scale:2});
   const cap=upscaleTarget(3000,2000,4);assert.ok(cap.width*cap.height<=24e6);assert.ok(cap.scale<4);
   assert.equal(upscaleTarget(7000,5000,2),null);assert.equal(upscaleTarget(800,600,3),null);
+  const large=upscaleTarget(2800,1750,4);
+  assert.ok(Math.abs(large.scale-2.21)<.01);
+  const retry=retryTarget(2800,1750,large);
+  assert.ok(retry.scale<large.scale && retry.width*retry.height<=12e6);
+  assert.equal(outputEncoding('image/jpeg',large).format,'image/jpeg');
+  assert.equal(outputEncoding('image/png',large).format,'image/webp');
+  assert.equal(outputEncoding('image/png',upscaleTarget(800,600,2)).format,'image/png');
+  assert.equal(outputEncoding('image/png',upscaleTarget(800,600,2),true).format,'image/webp');
 });
 
 test('worker protects Ultra and admin callbacks, issues correct invoices, activates plans, runs ESRGAN',async()=>{
-  const {sql,adapter}=database(),calls=[],pending=[],transforms=[],sizes=new Map();let seq=0;
-  const bytes=(w,h)=>{const b=Buffer.from(`mock-${++seq}`);sizes.set(b.toString(),{width:w,height:h,format:'image/png'});return b;};
+  const {sql,adapter}=database(),calls=[],pending=[],transforms=[],draws=[],outputs=[],sizes=new Map();let seq=0,source={width:800,height:600,format:'image/png'},failNext=null;
+  const bytes=(w,h,format='image/png')=>{const b=Buffer.from(`mock-${++seq}`);sizes.set(b.toString(),{width:w,height:h,format});return b;};
   const oldFetch=globalThis.fetch;
   globalThis.fetch=async (url,init)=>{
-    if(String(url).includes('/file/bot'))return new Response(bytes(800,600));
+    if(String(url).includes('/file/bot'))return new Response(bytes(source.width,source.height,source.format));
     const method=String(url).split('/').at(-1),body=init.body instanceof FormData?init.body:JSON.parse(init.body);calls.push({method,body});
     return Response.json({ok:true,result:method==='getFile'?{file_path:'photo/test.png'}:method==='sendDocument'?{document:{file_id:'upscaled'}}:{}});
   };
   const read=async s=>{const data=sizes.get(Buffer.from(await new Response(s).arrayBuffer()).toString());assert.ok(data);return data;};
-  const images={info:read,input(body){const original=read(body);let options;return {transform(op){transforms.push(op);options=op;return this;},async output({format}){const base=await original;return {response:()=>new Response(bytes(options.width||base.width,options.height||base.height),{headers:{'content-type':format}})};}};}};
+  const images={info:read,input(body){const original=read(body),ops=[];return {
+    transform(op){transforms.push(op);ops.push(op);return this;},
+    draw(overlay,op){assert.ok(overlay);draws.push(op);return this;},
+    async output(opts){
+      outputs.push(opts);const base=await original,resize=ops.findLast(x=>x.width&&x.height)||{};
+      if(failNext==='always')throw new Error('test persistent provider failure');
+      if(failNext==='provider'){failNext=null;throw new Error('test provider unsupported dimensions');}
+      if(failNext==='size'){failNext=null;return {response:()=>new Response('oversized',{headers:{'content-length':'21000000'}})};}
+      return {response:()=>new Response(bytes(resize.width||base.width,resize.height||base.height,opts.format),{headers:{'content-type':opts.format}})};
+    }
+  };}};
   const env={DB:adapter,TELEGRAM_BOT_TOKEN:'test-token',ADMIN_TELEGRAM_ID:'99999',TELEGRAM_WEBHOOK_SECRET:'secret-test',IMAGES:images};
   const ctx={waitUntil(p){pending.push(p);}};
   const run=async(update,secret='secret-test',expected=200)=>{const response=await worker.fetch(new Request('https://worker.test',{method:'POST',headers:{'X-Telegram-Bot-Api-Secret-Token':secret},body:JSON.stringify(update)}),env,ctx);assert.equal(response.status,expected);await Promise.all(pending.splice(0));};
@@ -121,5 +139,34 @@ test('worker protects Ultra and admin callbacks, issues correct invoices, activa
     await run(cb(20202,'ai:upscale'));assert.ok(last('sendMessage').reply_markup.inline_keyboard.flat().some(x=>x.callback_data==='ai:upscale:4'));
     await run(cb(20202,'ai:upscale:2'));assert.ok(transforms.some(x=>x.fit?.upscale==='generate'));assert.match(last('sendDocument').get('document').name,/1600x1200/);
     assert.equal(sql.prepare('SELECT file_id FROM source_images WHERE telegram_id=?').get('20202').file_id,'upscaled');
+    assert.ok(draws.some(x=>x.composite==='atop'&&x.opacity===.62));
+    assert.ok(transforms.some(x=>x.sharpen?.mode==='gaussian'&&x.sharpen.amount<1));
+    assert.equal(last('sendDocument').get('document').type,'image/png');
+    // Simulate the reported 2.21x large-photo request: provider rejects first
+    // attempt; a real AI retry returns a smaller, compact result.
+    source={width:2800,height:1750,format:'image/jpeg'};
+    await run({message:{chat:{id:20202},from:{id:20202,language_code:'en'},photo:[{file_id:'large-original'}]}});
+    let prior=transforms.filter(x=>x.fit?.upscale==='generate').length;
+    failNext='provider'; await run(cb(20202,'ai:upscale:4'));
+    assert.equal(transforms.filter(x=>x.fit?.upscale==='generate').length-prior,2);
+    assert.equal(last('sendDocument').get('document').type,'image/jpeg');
+    assert.match(last('sendDocument').get('caption'),/Scale adjusted/);
+    const fileName=last('sendDocument').get('document').name;
+    assert.ok(fileName.endsWith('.jpg'));
+    assert.equal(outputs.at(-1).quality,93);
+    // Oversized PNG/output is also recovered without an additional quota draw;
+    // the original source is only replaced after successful delivery.
+    await run({message:{chat:{id:20202},from:{id:20202,language_code:'en'},photo:[{file_id:'large-second'}]}});
+    prior=draws.length;failNext='size';await run(cb(20202,'ai:upscale:4'));
+    assert.equal(draws.length-prior,2);
+    assert.equal(last('sendDocument').get('document').type,'image/jpeg');
+    assert.equal(sql.prepare('SELECT file_id FROM source_images WHERE telegram_id=?').get('20202').file_id,'upscaled');
+    assert.equal((await getEntitlement(env,20202)).plan,'ultra');
+    await run({message:{chat:{id:20202},from:{id:20202,language_code:'en'},photo:[{file_id:'retain-original'}]}});
+    const documentsBefore=calls.filter(x=>x.method==='sendDocument').length;
+    failNext='always';await run(cb(20202,'ai:upscale:4'));failNext=null;
+    assert.equal(calls.filter(x=>x.method==='sendDocument').length,documentsBefore);
+    assert.equal(sql.prepare('SELECT file_id FROM source_images WHERE telegram_id=?').get('20202').file_id,'retain-original');
+    assert.match(last('sendMessage').text,/AI-PROVIDER/);
   } finally {globalThis.fetch=oldFetch;}
 });
